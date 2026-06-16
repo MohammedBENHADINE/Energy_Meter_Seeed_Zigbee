@@ -1,0 +1,2 @@
+source C:/Espressif/projects/Energy_Meter_Zigbee/build/gdbinit/symbols
+source C:/Espressif/projects/Energy_Meter_Zigbee/build/gdbinit/connect

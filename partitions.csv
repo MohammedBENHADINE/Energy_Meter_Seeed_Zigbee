@@ -1,0 +1,7 @@
+# Name,     Type, SubType, Offset,  Size, Flags
+# v2.x: zb_storage as NVS subtype (initialized via nvs_flash_init_partition).
+nvs,        data, nvs,     0x9000,  0x6000,
+phy_init,   data, phy,     0xf000,  0x1000,
+factory,    app,  factory, 0x10000, 1M,
+zb_storage, data, nvs,     ,        0x4000,
+zb_fct,     data, nvs,     ,        0x1000, readonly,
