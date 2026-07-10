@@ -5,6 +5,7 @@
  */
 
 #include <string.h>
+#include <math.h>
 #include "bl0939.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -144,6 +145,80 @@ esp_err_t bl0939_read(bl0939_reading_t *out)
     out->energy_1     = (float)cfa / BL0939_EREF;
     out->energy_2     = (float)cfb / BL0939_EREF;
     out->energy_total = out->energy_1 + out->energy_2;
+
+    /* Fast RMS (bytes 1–3 = IA_FAST_RMS, bytes 13–15 = IB_FAST_RMS) */
+    out->ia_fast_rms = le24_u(&pkt[1]);
+    out->ib_fast_rms = le24_u(&pkt[13]);
+
+    /* Temperature — TPS1 bytes 28–29 (LE), byte 30 = 0x00 reserved
+     * TPS2 bytes 31–32, byte 33 = 0x00 reserved
+     * Both are 10-bit values stored little-endian in 2 bytes. */
+    out->tps1_raw = (uint16_t)pkt[28] | ((uint16_t)(pkt[29] & 0x03) << 8);
+    out->tps2_raw = (uint16_t)pkt[31] | ((uint16_t)(pkt[32] & 0x03) << 8);
+    /* Internal temperature formula (datasheet 2.11):
+     * Tx = (170/448) × (TB/2 − 32) − 45   where TB = tps1_raw */
+    if (out->tps1_raw > 0) {
+        out->temp_internal_c = (170.0f / 448.0f) * ((float)out->tps1_raw / 2.0f - 32.0f) - 45.0f;
+    } else {
+        out->temp_internal_c = -99.0f;  /* not available */
+    }
+
+    /* Derived: apparent power = V × I (no phase info needed) */
+    out->apparent_power_1 = out->voltage * out->current_1;
+    out->apparent_power_2 = out->voltage * out->current_2;
+
+    /* Phase fields not populated here — call bl0939_read_phase() separately */
+    out->phase_valid = false;
+
+    return ESP_OK;
+}
+
+/* ─── individual register read helper ──────────────────────────────────── */
+/* BL0939 single-register read: send {0x55, addr}, receive 4 bytes
+ * {DATA_L, DATA_M, DATA_H, CHECKSUM}.
+ * Checksum = (~(0x55 + addr + DATA_L + DATA_M + DATA_H)) & 0xFF */
+static esp_err_t bl0939_read_reg(uint8_t addr, uint32_t *value)
+{
+    uart_flush_input(BL0939_UART_PORT);
+    const uint8_t req[2] = {BL0939_READ_COMMAND, addr};
+    uart_write_bytes(BL0939_UART_PORT, req, 2);
+
+    uint8_t resp[4];
+    int n = uart_read_bytes(BL0939_UART_PORT, resp, 4, pdMS_TO_TICKS(100));
+    if (n != 4) return ESP_ERR_TIMEOUT;
+
+    uint8_t chk = ~((BL0939_READ_COMMAND + addr + resp[0] + resp[1] + resp[2]) & 0xFF);
+    if (chk != resp[3]) return ESP_ERR_INVALID_CRC;
+
+    *value = (uint32_t)resp[0] | ((uint32_t)resp[1] << 8) | ((uint32_t)resp[2] << 16);
+    return ESP_OK;
+}
+
+esp_err_t bl0939_read_phase(bl0939_reading_t *reading)
+{
+    if (!reading) return ESP_ERR_INVALID_ARG;
+
+    uint32_t a_corner = 0, b_corner = 0;
+    esp_err_t err;
+
+    err = bl0939_read_reg(0x0C, &a_corner);
+    if (err != ESP_OK) { ESP_LOGW(TAG, "A_CORNER read failed: %s", esp_err_to_name(err)); return err; }
+
+    err = bl0939_read_reg(0x0D, &b_corner);
+    if (err != ESP_OK) { ESP_LOGW(TAG, "B_CORNER read failed: %s", esp_err_to_name(err)); return err; }
+
+    /* A_CORNER and B_CORNER are 16-bit unsigned (only low 16 bits valid) */
+    uint16_t ca = (uint16_t)(a_corner & 0xFFFF);
+    uint16_t cb = (uint16_t)(b_corner & 0xFFFF);
+
+    /* Phase angle formula (datasheet 2.9):
+     * phase (rad) = 2π × CORNER × (fc / f0)
+     * fc = 50 Hz (AC line), f0 = 1 MHz (sampling) */
+    reading->phase_angle_1 = 2.0f * 3.14159265f * (float)ca * (50.0f / 1000000.0f);
+    reading->phase_angle_2 = 2.0f * 3.14159265f * (float)cb * (50.0f / 1000000.0f);
+    reading->power_factor_1 = cosf(reading->phase_angle_1);
+    reading->power_factor_2 = cosf(reading->phase_angle_2);
+    reading->phase_valid = true;
 
     return ESP_OK;
 }

@@ -61,25 +61,63 @@ extern "C" {
 
 /* ─── decoded reading ───────────────────────────────────────────────────── */
 typedef struct {
-    float voltage;       /* V (RMS), shared */
-    float current_1;     /* A (RMS), channel 1 */
-    float current_2;     /* A (RMS), channel 2 */
-    float power_1;       /* W, channel 1 (signed: bidirectional) */
-    float power_2;       /* W, channel 2 */
-    float energy_1;      /* kWh, channel 1 (cumulative pulse count) */
-    float energy_2;      /* kWh, channel 2 */
-    float energy_total;  /* kWh, sum */
-    int32_t cf1_cnt;     /* raw channel-1 energy pulse count */
-    int32_t cf2_cnt;     /* raw channel-2 energy pulse count */
+    /* ── Core measurements (all from the 35-byte packet) ───────────────── */
+    float voltage;          /* V (RMS), shared single VP input */
+    float current_1;        /* A (RMS), channel 1 (IA) */
+    float current_2;        /* A (RMS), channel 2 (IB) */
+    float power_1;          /* W active, ch1 (signed: negative = export) */
+    float power_2;          /* W active, ch2 */
+    float energy_1;         /* kWh, ch1 (algebraic: import − export) */
+    float energy_2;         /* kWh, ch2 */
+    float energy_total;     /* kWh, ch1 + ch2 */
+    int32_t cf1_cnt;        /* raw energy pulse count ch1 (signed) */
+    int32_t cf2_cnt;        /* raw energy pulse count ch2 (signed) */
+
+    /* ── Fast RMS (bytes 1–3 and 13–15 in packet) ───────────────────────
+     * Updated per half-cycle (~10ms). Used for overcurrent/leakage
+     * detection. Compare raw value against IA/IB_FAST_RMS_CTRL[14:0]
+     * threshold.  NOT for metering (too noisy). */
+    uint32_t ia_fast_rms;
+    uint32_t ib_fast_rms;
+
+    /* ── Temperature (bytes 28–32 in packet) ────────────────────────────
+     * TPS1 = internal die; TPS2 = external VT pin sensor.
+     * Formulas from datasheet:
+     *   Tx_internal = (170/448) × (TPS1_raw/2 − 32) − 45   [°C]
+     *   TPS2_raw: full-scale 1024 → 0.55×VDD = 1.815V max. */
+    float    temp_internal_c;  /* on-chip die temperature, °C */
+    uint16_t tps1_raw;         /* raw 10-bit TPS1 value */
+    uint16_t tps2_raw;         /* raw 10-bit TPS2 value (0 if not connected) */
+
+    /* ── Derived (computed locally, no extra register reads) ────────────── */
+    float apparent_power_1;    /* VA = voltage × current_1 */
+    float apparent_power_2;
+
+    /* ── Phase angle / power factor ─────────────────────────────────────
+     * NOT in the 35-byte packet. Populated only if bl0939_read_phase()
+     * is called separately (individual reads of A_CORNER 0x0C, B_CORNER 0x0D).
+     * Formula: phase (rad) = 2π × CORNER_raw × (50.0 / 1e6) */
+    float phase_angle_1;       /* radians */
+    float phase_angle_2;
+    float power_factor_1;      /* cos(phase_angle_1) */
+    float power_factor_2;
+    bool  phase_valid;         /* true only after bl0939_read_phase() succeeds */
 } bl0939_reading_t;
 
 /* Initialise UART and write the BL0939 config registers. */
 esp_err_t bl0939_init(void);
 
-/* Request a packet, read + validate it, and decode into `out`.
- * Returns ESP_OK on a valid packet, ESP_ERR_* otherwise. Blocking with
- * a short timeout; call from a task on your polling cadence. */
+/* Request the 35-byte full-packet, validate checksum, and decode all
+ * available fields into `out` (voltage, currents, powers, energies, fast
+ * RMS, temperature).  Phase angle fields are NOT populated here — call
+ * bl0939_read_phase() afterwards if needed.  Blocking, ~100ms timeout. */
 esp_err_t bl0939_read(bl0939_reading_t *out);
+
+/* Read A_CORNER (0x0C) and B_CORNER (0x0D) via individual register reads
+ * and compute phase angle + power factor for both channels.  Updates the
+ * phase_* fields in `reading` and sets phase_valid = true on success.
+ * Call after bl0939_read() when power factor is needed.  Adds ~20ms. */
+esp_err_t bl0939_read_phase(bl0939_reading_t *reading);
 
 #ifdef __cplusplus
 }
