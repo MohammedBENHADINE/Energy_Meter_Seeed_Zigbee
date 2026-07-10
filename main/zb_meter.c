@@ -29,6 +29,9 @@
 #include <math.h>
 #include <string.h>
 
+#include "driver/gpio.h"
+#include "status_led.h"
+
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -186,6 +189,7 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     switch (signal_type) {
     case EZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "Initialize Zigbee stack");
+        status_led_set(LED_STATE_IDLE);
         ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
         break;
     case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
@@ -194,11 +198,13 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
         if (status == EZB_BDB_STATUS_SUCCESS) {
             ESP_LOGI(TAG, "Device started up in%s factory-reset mode", ezb_bdb_is_factory_new() ? "" : " non");
             if (ezb_bdb_is_factory_new()) {
+                status_led_set(LED_STATE_STEERING);
                 ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
             } else {
                 ESP_LOGI(TAG, "Device reboot");
             }
         } else {
+            status_led_set(LED_STATE_IDLE);
             ESP_LOGW(TAG, "The %s failed with status(0x%02x), retrying", ezb_app_signal_to_string(signal_type), status);
             ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
         }
@@ -210,13 +216,16 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             ezb_nwk_get_extended_panid(&extended_pan_id);
             ESP_LOGI(TAG, "Joined network successfully: PAN ID(0x%04hx, EXT: 0x%llx), Channel(%d), Short Address(0x%04hx)",
                      ezb_nwk_get_panid(), extended_pan_id.u64, ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
+            status_led_set(LED_STATE_JOINED);
         } else {
             ESP_LOGW(TAG, "Failed to join network with status(0x%02x), retrying", status);
+            status_led_set(LED_STATE_STEERING);
             ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
         }
     } break;
     case EZB_ZDO_SIGNAL_LEAVE:
         ESP_LOGW(TAG, "Left the network");
+        status_led_set(LED_STATE_IDLE);
         break;
     default:
         ESP_LOGI(TAG, "Zigbee APP Signal: %s(type: 0x%02x)", ezb_app_signal_to_string(signal_type), signal_type);
@@ -395,6 +404,21 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(nvs_flash_init_partition(ESP_ZIGBEE_STORAGE_PARTITION_NAME));
+
+     /* External antenna: GPIO3 low = enable RF switch, GPIO14 high = external */
+    gpio_config_t ant_io = {
+        .pin_bit_mask = (1ULL << 3) | (1ULL << 14),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&ant_io);
+    gpio_set_level(3,  0);
+    gpio_set_level(14, 1);
+    ESP_LOGI(TAG, "External antenna enabled");
+
+    status_led_start();
 
     /* Metering subsystem: starts the BL0939 polling task independently of
      * Zigbee. meter_poll_task (above) reads its latest snapshot. */
