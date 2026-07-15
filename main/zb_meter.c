@@ -201,11 +201,23 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
                 status_led_set(LED_STATE_STEERING);
                 ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
             } else {
-                ESP_LOGI(TAG, "Device reboot");
+                /* Non-factory-new: we have stored credentials — trigger steering
+                 * so the stack actually attempts to rejoin the network. Without
+                 * this, the device just sits idle after the reboot signal. */
+                ESP_LOGI(TAG, "Device reboot — rejoining network");
+                status_led_set(LED_STATE_STEERING);
+                ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
             }
+        } else if (status == EZB_BDB_STATUS_IN_PROGRESS) {
+            /* Stack is busy — do not re-trigger, just wait for the next signal */
+            ESP_LOGD(TAG, "%s in progress — waiting", ezb_app_signal_to_string(signal_type));
         } else {
+            /* Genuine failure — retry initialization after a short pause.
+             * We cannot vTaskDelay here (stack context), so just log and
+             * let the stack recover; it will re-fire the signal. */
             status_led_set(LED_STATE_IDLE);
-            ESP_LOGW(TAG, "The %s failed with status(0x%02x), retrying", ezb_app_signal_to_string(signal_type), status);
+            ESP_LOGW(TAG, "%s failed (0x%02x) — will retry",
+                     ezb_app_signal_to_string(signal_type), status);
             ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
         }
     } break;

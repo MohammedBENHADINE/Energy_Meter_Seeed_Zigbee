@@ -137,11 +137,18 @@ static void button_task(void *arg)
                 press_start = 0;
 
                 if (held_ms >= BUTTON_LONG_PRESS_MS) {
-                    ESP_LOGW(TAG, "Long press %lldms — leaving network, re-pairing", held_ms);
+                    ESP_LOGW(TAG, "Long press %lldms — factory reset, fresh pairing", held_ms);
                     status_led_set(LED_STATE_STEERING);
 
+                    /* ezb_bdb_factory_reset() wipes all Zigbee NVRAM (network
+                     * key, short address, PAN ID, binding table) and triggers
+                     * a full stack restart as factory-new. The normal boot flow
+                     * then fires EZB_BDB_SIGNAL_DEVICE_FIRST_START → steering.
+                     * This is the correct way to force a fresh join on a new
+                     * network — steering alone won't work if the device still
+                     * holds credentials from a different/dead network. */
                     esp_zigbee_lock_acquire(portMAX_DELAY);
-                    ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
+                    esp_zigbee_factory_reset();
                     esp_zigbee_lock_release();
                 } else {
                     ESP_LOGD(TAG, "Short press %lldms — ignored", held_ms);
