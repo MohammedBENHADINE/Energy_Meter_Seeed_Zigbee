@@ -88,15 +88,6 @@
 #ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID
 #define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID        0x050B
 #endif
-#ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_REACTIVE_POWER_ID
-#define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_REACTIVE_POWER_ID      0x050E
-#endif
-#ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID
-#define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID      0x050F
-#endif
-#ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID
-#define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID        0x0510
-#endif
 #ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_AC_VOLTAGE_MULTIPLIER_ID
 #define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_AC_VOLTAGE_MULTIPLIER_ID 0x0600
 #endif
@@ -171,6 +162,46 @@
 #define METER_CURRENT_REPORTABLE_CHANGE  20  /* 20 mA  (divisor 1000) */
 #define METER_POWER_REPORTABLE_CHANGE    5   /* 0.5 W  (divisor 10) */
 
+/* ─── Electrical Measurement — additional attribute IDs ──────────────────── */
+#ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID
+#define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID      0x050F
+#endif
+#ifndef EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID
+#define EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID        0x0510
+#endif
+
+/* ─── Temperature Measurement (0x0402) ───────────────────────────────────────
+ * Exposes the BL0939 on-chip die temperature (TPS1 register, bytes 28-29
+ * of the 35-byte UART packet). Standard ZCL cluster recognized by any
+ * coordinator. MeasuredValue unit: int16 in 0.01 °C steps. */
+#ifndef EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT
+#define EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT                 0x0402
+#endif
+#ifndef EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID
+#define EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID     0x0000
+#endif
+#ifndef EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MIN_MEASURED_VALUE_ID
+#define EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MIN_MEASURED_VALUE_ID 0x0001
+#endif
+#ifndef EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MAX_MEASURED_VALUE_ID
+#define EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MAX_MEASURED_VALUE_ID 0x0002
+#endif
+
+/* BL0939 operating range per datasheet section 1.7.2, in 0.01°C units */
+#define METER_TEMP_MIN_RAW  (-4000)   /* -40.00 °C */
+#define METER_TEMP_MAX_RAW  (10500)   /* 105.00 °C */
+
+/* ─── re-pair button (D1 / GPIO1 on the XIAO ESP32C6) ───────────────────
+ * Wire D1 to GND only — NOT to 5V. ESP32-C6 GPIOs are 3.3V logic, not 5V
+ * tolerant; shorting D1 to 5V risks damaging that pin. Internal pull-up
+ * is enabled in software, so D1-to-GND is all the wiring needed (matches
+ * Seeed's own D1 button reference wiring: pull-up + active-low to GND).
+ * Hold for REPAIR_BUTTON_HOLD_MS to confirm — avoids a stray bounce or
+ * accidental brush against GND triggering a full re-pair by accident. */
+#define REPAIR_BUTTON_GPIO     GPIO_NUM_1
+#define REPAIR_BUTTON_POLL_MS  50
+#define REPAIR_BUTTON_HOLD_MS  3000
+
 /* ─── device config (unchanged from the original mock; still valid v2.x) ─ */
 
 #define ESP_ZIGBEE_ZED_CONFIG()                         \
@@ -199,4 +230,4 @@
     {                                                    \
         .device_config = ESP_ZIGBEE_ZED_CONFIG(),        \
         .platform_config = ESP_ZIGBEE_PLATFORM_CONFIG(), \
-    };
+    }

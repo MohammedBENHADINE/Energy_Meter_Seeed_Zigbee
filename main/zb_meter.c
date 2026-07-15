@@ -99,13 +99,17 @@ static void meter_push_attr(uint8_t ep, uint16_t cluster_id, uint16_t attr_id, v
 /* ─── push one channel's latest reading into its endpoint's attributes ──── */
 
 static void meter_update_channel(uint8_t ep, energy_accum_t *acc,
-                                  float voltage, float current, float active_power,
-                                  int32_t raw_cf)
+                                  const bl0939_reading_t *r, int ch)
 {
+    float voltage      = r->voltage;
+    float current      = (ch == 1) ? r->current_1 : r->current_2;
+    float active_power = (ch == 1) ? r->power_1   : r->power_2;
+    int32_t raw_cf     = (ch == 1) ? r->cf1_cnt   : r->cf2_cnt;
+
     /* --- chip-measured quantities (straight from the BL0939) --- */
-    uint16_t v_raw = (uint16_t)lroundf(voltage * METER_VOLTAGE_DIVISOR);
-    uint16_t i_raw = (uint16_t)lroundf(current * METER_CURRENT_DIVISOR);
-    int16_t  p_raw = (int16_t)lroundf(active_power * METER_POWER_DIVISOR);
+    uint16_t v_raw = (uint16_t)lroundf(voltage      * METER_VOLTAGE_DIVISOR);
+    uint16_t i_raw = (uint16_t)lroundf(current      * METER_CURRENT_DIVISOR);
+    int16_t  p_raw = (int16_t)lroundf(active_power  * METER_POWER_DIVISOR);
 
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
                      EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_RMS_VOLTAGE_ID, &v_raw);
@@ -114,36 +118,36 @@ static void meter_update_channel(uint8_t ep, energy_accum_t *acc,
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
                      EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID, &p_raw);
 
-    /* --- derived quantities ---
-     * The BL0939 only measures RMS voltage, RMS current and active power —
-     * it has no phase reference, so it can't measure reactive power,
-     * apparent power or power factor directly. These three are computed
-     * from the measured values (S = V*I is exact; PF = P/S is exact;
-     * Q = sqrt(S^2 - P^2) gives the correct MAGNITUDE but not the
-     * inductive/capacitive sign, which needs phase info we don't have).
-     * Included because the SPM01 reference exposes them — flagged here so
-     * it's clear these three are computed, not chip-measured. */
+    /* --- apparent power (always derived: S = V × I) --- */
     float apparent_power = voltage * current;
-    float pf = (apparent_power > 0.5f) ? (active_power / apparent_power) : 1.0f;
-    if (pf > 1.0f)  pf = 1.0f;
-    if (pf < -1.0f) pf = -1.0f;
-    float s2_minus_p2 = apparent_power * apparent_power - active_power * active_power;
-    float reactive_mag = sqrtf(s2_minus_p2 > 0.0f ? s2_minus_p2 : 0.0f);
-
-    uint16_t s_raw  = (uint16_t)lroundf(apparent_power * METER_POWER_DIVISOR);
-    int16_t  q_raw  = (int16_t)lroundf(reactive_mag * METER_POWER_DIVISOR);
-    int8_t   pf_raw = (int8_t)lroundf(pf * 100.0f);
-
+    uint16_t s_raw = (uint16_t)lroundf(apparent_power * METER_POWER_DIVISOR);
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
                      EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID, &s_raw);
-    meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
-                     EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_REACTIVE_POWER_ID, &q_raw);
+
+    /* --- power factor: hardware measurement preferred over derived.
+     * BL0939 A_CORNER/B_CORNER give the real phase angle between V and I
+     * zero-crossings (updated every 60s via bl0939_read_phase()).
+     * Falls back to P/S until phase_valid = true. */
+    float pf;
+    if (r->phase_valid) {
+        pf = (ch == 1) ? r->power_factor_1 : r->power_factor_2;
+    } else {
+        pf = (apparent_power > 0.5f) ? (active_power / apparent_power) : 1.0f;
+    }
+    if (pf >  1.0f) pf =  1.0f;
+    if (pf < -1.0f) pf = -1.0f;
+    int8_t pf_raw = (int8_t)lroundf(pf * 100.0f);
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
                      EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID, &pf_raw);
 
-    /* --- bidirectional energy --- fed from the chip's own signed CF
-     * pulse counter (see energy_accum.h for why this needs splitting into
-     * two monotonic buckets rather than reporting the signed raw value). */
+    /* --- board temperature (BL0939 TPS1 on-chip die sensor).
+     * Same physical sensor on both channels; both endpoints carry it
+     * so each endpoint is fully self-contained. Unit: int16, 0.01°C. */
+    int16_t temp_raw = (int16_t)lroundf(r->temp_internal_c * 100.0f);
+    meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                     EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp_raw);
+
+    /* --- bidirectional energy (from BL0939 signed CF pulse counter) --- */
     energy_accum_update(acc, raw_cf);
     uint64_t delivered_centikwh = energy_accum_delivered_centikwh(acc);
     uint64_t received_centikwh  = energy_accum_received_centikwh(acc);
@@ -151,15 +155,17 @@ static void meter_update_channel(uint8_t ep, energy_accum_t *acc,
     uint8_t delivered_u48[6];
     uint8_t received_u48[6];
     u48_pack_le(delivered_u48, delivered_centikwh);
-    u48_pack_le(received_u48, received_centikwh);
+    u48_pack_le(received_u48,  received_centikwh);
 
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_METERING,
                      EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID, delivered_u48);
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_METERING,
                      EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_RECEIVED_ID, received_u48);
 
-    ESP_LOGD(TAG, "[EP%d] V=%.1f I=%.3f P=%.1f S=%.1f Q=%.1f PF=%.2f | delivered=%.2f kWh received=%.2f kWh",
-             ep, voltage, current, active_power, apparent_power, reactive_mag, pf,
+    ESP_LOGD(TAG, "[EP%d] V=%.1f I=%.3f P=%.1f S=%.1f PF=%.2f(%s) T=%.1f°C"
+                  " | del=%.2f kWh rec=%.2f kWh",
+             ep, voltage, current, active_power, apparent_power, pf,
+             r->phase_valid ? "hw" : "drv", r->temp_internal_c,
              delivered_centikwh / 100.0f, received_centikwh / 100.0f);
 }
 
@@ -171,10 +177,8 @@ static void meter_poll_task(void *pvParameters)
     while (1) {
         bl0939_reading_t r;
         if (metering_get_latest(&r)) {
-            meter_update_channel(ESP_ZIGBEE_METER_CH1_EP_ID, &s_accum_ch1,
-                                  r.voltage, r.current_1, r.power_1, r.cf1_cnt);
-            meter_update_channel(ESP_ZIGBEE_METER_CH2_EP_ID, &s_accum_ch2,
-                                  r.voltage, r.current_2, r.power_2, r.cf2_cnt);
+            meter_update_channel(ESP_ZIGBEE_METER_CH1_EP_ID, &s_accum_ch1, &r, 1);
+            meter_update_channel(ESP_ZIGBEE_METER_CH2_EP_ID, &s_accum_ch2, &r, 2);
         }
         vTaskDelay(pdMS_TO_TICKS(METER_POLL_MS));
     }
@@ -301,7 +305,6 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_RMS_VOLTAGE_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_RMS_CURRENT_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID, &zero_s16);
-    ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_REACTIVE_POWER_ID, &zero_s16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID, &zero_s8);
 
@@ -338,7 +341,25 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
     ezb_zcl_metering_cluster_desc_add_attr(metering_desc, EZB_ZCL_ATTR_METERING_SUMMATION_FORMATTING_ID, &summation_formatting);
     ezb_zcl_metering_cluster_desc_add_attr(metering_desc, EZB_ZCL_ATTR_METERING_METERING_DEVICE_TYPE_ID, &metering_device_type);
 
-    /* --- endpoint: bundle the three clusters, identify as a Metering Device --- */
+    /* --- Temperature Measurement cluster (0x0402) ---
+     * BL0939 on-chip die temperature from TPS1 register (bytes 28-29 of
+     * the 35-byte packet). Same sensor on both channels; both endpoints
+     * carry it so each is self-contained. MeasuredValue init = 0x8000
+     * (ZCL "not available") until first real reading arrives. */
+    ezb_zcl_temperature_measurement_cluster_server_config_t temp_cfg = {0};
+    ezb_zcl_cluster_desc_t temp_desc =
+        ezb_zcl_temperature_measurement_create_cluster_desc(&temp_cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    /* Add min/max as optional attributes — the config struct only holds the
+     * mandatory MeasuredValue; min/max are added separately. */
+    int16_t temp_min = METER_TEMP_MIN_RAW;
+    int16_t temp_max = METER_TEMP_MAX_RAW;
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(temp_desc,
+        EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MIN_MEASURED_VALUE_ID, &temp_min);
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(temp_desc,
+        EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MAX_MEASURED_VALUE_ID, &temp_max);
+
+    /* --- endpoint: bundle all clusters, identify as a Metering Device --- */
     ezb_af_ep_config_t ep_config = {
         .ep_id              = ep_id,
         .app_profile_id     = EZB_AF_HA_PROFILE_ID,
@@ -350,6 +371,7 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, basic_desc));
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, elec_desc));
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, metering_desc));
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, temp_desc));
 
     return ep_desc;
 }

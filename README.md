@@ -368,3 +368,161 @@ Energy_Meter_Zigbee/
 - **Energy counter resets on power cycle:** The BL0939 has no non-volatile memory whatsoever. All registers — including the energy accumulators CFA_CNT and CFB_CNT — are RAM-based and reset to zero on any power loss or chip reset. Within a continuous powered session this is not an issue: the counters accumulate correctly in hardware and can be read at any cadence (polling every 4 hours gives you the exact energy consumed over those 4 hours, no snapshot summing needed). Across sessions however all history is lost and the meter starts from zero. The fix is NVS persistence: write the latest counts to NVS every 60 seconds, restore them as an offset on boot. Not yet implemented.
 - **Power factor / frequency not available:** the BL0939 does not expose these registers.
 - **Gateway polling only:** the gateway reads attributes on a timer; the device does not push reports. Future: configure attribute reporting for lower latency.
+
+
+
+# Zigbee Interface — 2-Channel Energy Meter
+
+## Device Identity
+
+| Parameter | Value |
+|---|---|
+| Manufacturer | `XIAO` |
+| Model CH1 | `2CH-METER-CH1` |
+| Model CH2 | `2CH-METER-CH2` |
+| Network role | End Device (ZED), non-sleepy |
+| HA Device ID | `0x0501` (Metering Device) |
+| Profile | Home Automation (`0x0104`) |
+
+---
+
+## Endpoint Structure
+
+Two independent endpoints, one per CT channel. Each endpoint is a fully
+self-contained metering device — same cluster set, different model identifier.
+
+| Endpoint | CT Channel | Model Identifier |
+|---|---|---|
+| **EP1** | Channel 1 (IA / CFA) | `2CH-METER-CH1` |
+| **EP2** | Channel 2 (IB / CFB) | `2CH-METER-CH2` |
+
+---
+
+## Clusters per Endpoint
+
+### Basic (0x0000) — Server
+
+| Attribute | ID | Value |
+|---|---|---|
+| ZCL Version | 0x0000 | SDK default |
+| Power Source | 0x0007 | Mains (0x01) |
+| ManufacturerName | 0x0004 | `XIAO` |
+| ModelIdentifier | 0x0005 | `2CH-METER-CH1` / `2CH-METER-CH2` |
+
+---
+
+### Electrical Measurement (0x0B04) — Server
+
+| Attribute | ID | Type | Source | Scale | Update cadence |
+|---|---|---|---|---|---|
+| MeasurementType | 0x0000 | u32 | Static | — | Boot only |
+| **RMSVoltage** | 0x0505 | u16 | BL0939 `V_RMS` | ÷10 → V | 10 s |
+| **RMSCurrent** | 0x0508 | u16 | BL0939 `IA_RMS` / `IB_RMS` | ÷1000 → A | 10 s |
+| **ActivePower** | 0x050B | s16 | BL0939 `A_WATT` / `B_WATT` | ÷10 → W | 10 s |
+| **ApparentPower** | 0x050F | u16 | Derived: V × I | ÷10 → VA | 10 s |
+| **PowerFactor** | 0x0510 | s8 | BL0939 `A_CORNER`/`B_CORNER` (hw) or P/S (fallback) | ÷100 | 60 s (hw) / 10 s (fallback) |
+| ACVoltageMultiplier | 0x0600 | u16 | Static = 1 | — | Boot only |
+| ACVoltageDivisor | 0x0601 | u16 | Static = 10 | — | Boot only |
+| ACCurrentMultiplier | 0x0602 | u16 | Static = 1 | — | Boot only |
+| ACCurrentDivisor | 0x0603 | u16 | Static = 1000 | — | Boot only |
+| ACPowerMultiplier | 0x0604 | u16 | Static = 1 | — | Boot only |
+| ACPowerDivisor | 0x0605 | u16 | Static = 10 | — | Boot only |
+
+> **ActivePower** is signed — negative values indicate reverse power flow (export).
+>
+> **PowerFactor** uses hardware measurement (BL0939 phase-angle registers A_CORNER / B_CORNER)
+> when available (`phase_valid = true`, updated every 60 s). Falls back to the derived
+> ratio P/S during the first 60 s after boot or if the phase read fails.
+>
+> **ApparentPower** is always derived (S = V × I). The BL0939 does not measure it directly.
+
+---
+
+### Simple Metering (0x0702) — Server
+
+| Attribute | ID | Type | Source | Scale | Update cadence |
+|---|---|---|---|---|---|
+| **CurrentSummationDelivered** | 0x0000 | u48 LE | BL0939 `CFA_CNT`/`CFB_CNT` (positive accumulation) | ÷100 → kWh | 60 s |
+| **CurrentSummationReceived** | 0x0001 | u48 LE | BL0939 `CFA_CNT`/`CFB_CNT` (negative accumulation) | ÷100 → kWh | 60 s |
+| Status | 0x0200 | u8 | Static = 0x00 | — | Boot only |
+| UnitOfMeasure | 0x0300 | u8 | Static = 0x00 (kWh) | — | Boot only |
+| Multiplier | 0x0301 | u24 | Static = 1 | — | Boot only |
+| Divisor | 0x0302 | u24 | Static = 100 | — | Boot only |
+| SummationFormatting | 0x0303 | u8 | Static = 0xE2 | — | Boot only |
+| MeteringDeviceType | 0x0306 | u8 | Static = 0x00 (Electric) | — | Boot only |
+
+> **Bidirectional energy:** The BL0939's `CFA_CNT`/`CFB_CNT` registers are signed algebraic
+> counters — positive power increments the count, negative power (export/reverse flow)
+> decrements it. The firmware splits this into two monotonic u48 buckets:
+> `CurrentSummationDelivered` accumulates import pulses only, `CurrentSummationReceived`
+> accumulates export pulses only. This matches the ZCL Metering spec's intent and mirrors
+> how commercial bidirectional meters (e.g. BITUO SPM01) report on zigbee2mqtt.
+>
+> **Energy counter note:** The BL0939 has no non-volatile memory. `CFA_CNT`/`CFB_CNT`
+> reset to zero on any power loss. Energy accumulation is therefore valid only within a
+> continuous powered session. NVS persistence is planned but not yet implemented.
+>
+> **Divisor convention:** Raw value = round(kWh × 100). This matches the gateway's
+> existing `/100.0f` handler. The Multiplier/Divisor attributes are set correctly per
+> spec so any standard ZCL client can also decode the value without hardcoding.
+
+---
+
+### Temperature Measurement (0x0402) — Server
+
+| Attribute | ID | Type | Source | Scale | Update cadence |
+|---|---|---|---|---|---|
+| **MeasuredValue** | 0x0000 | s16 | BL0939 `TPS1` (on-chip die) | ÷100 → °C | 10 s |
+| MinMeasuredValue | 0x0001 | s16 | Static = −4000 (−40.00 °C) | — | Boot only |
+| MaxMeasuredValue | 0x0002 | s16 | Static = 10500 (105.00 °C) | — | Boot only |
+
+> **Same physical sensor on both endpoints.** The BL0939 has one internal temperature
+> sensor (TPS1 register, bytes 28–29 of the 35-byte UART packet). Both EP1 and EP2
+> report the same value. Each endpoint is self-contained by design, so both carry it.
+>
+> **Conversion formula** (BL0939 datasheet section 2.11):
+> `T(°C) = (170/448) × (TPS1_raw/2 − 32) − 45`
+>
+> **Operating range:** −40 °C to +105 °C (datasheet section 1.7.2 limit range).
+> A value of `0x8000` means "not yet available" (initial value at boot before first read).
+
+---
+
+## Attribute Summary — Live Values per Endpoint
+
+| # | Cluster | Attribute | Updated every |
+|---|---|---|---|
+| 1 | 0x0B04 | RMSVoltage | 10 s |
+| 2 | 0x0B04 | RMSCurrent | 10 s |
+| 3 | 0x0B04 | ActivePower | 10 s |
+| 4 | 0x0B04 | ApparentPower | 10 s |
+| 5 | 0x0B04 | PowerFactor | 60 s (hw) / 10 s (fallback) |
+| 6 | 0x0702 | CurrentSummationDelivered | 60 s |
+| 7 | 0x0702 | CurrentSummationReceived | 60 s |
+| 8 | 0x0402 | MeasuredValue (temperature) | 10 s |
+
+8 live attributes × 2 endpoints = **16 live attributes** total on the device.
+Static/scaling attributes (multipliers, divisors, device type, etc.) are set at
+boot and never change.
+
+---
+
+## Gateway Detection Fingerprint
+
+The gateway's `detect_device_type()` function should identify this device by the
+presence of clusters **0x0B04 + 0x0702** (without 0x0006 On/Off) on each endpoint,
+which is the standard fingerprint for a measurement-only energy meter — the same
+combination the BITUO SPM01 presents on zigbee2mqtt.
+
+```
+EP1  server clusters: 0x0000 (Basic)
+                      0x0B04 (Electrical Measurement)   ← key
+                      0x0702 (Simple Metering)          ← key
+                      0x0402 (Temperature Measurement)
+     client clusters: none
+
+EP2  (identical structure, different ModelIdentifier)
+```
+
+This cluster fingerprint distinguishes the meter from a smart plug
+(`0x0B04 + 0x0006`) and from a pure temperature sensor (`0x0402` only).
