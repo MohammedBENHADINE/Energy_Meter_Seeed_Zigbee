@@ -76,9 +76,20 @@ static void u48_pack_le(uint8_t out[6], uint64_t value)
 static void meter_push_attr(uint8_t ep, uint16_t cluster_id, uint16_t attr_id, void *value_p)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    ezb_zcl_set_attr_value(ep, cluster_id, EZB_ZCL_CLUSTER_SERVER,
+    /* Captured as plain int (not the SDK's actual status enum type, which
+     * isn't confirmed) -- enum-to-int is always a safe implicit
+     * conversion in C, so this doesn't require knowing that type's exact
+     * name. ZCL status conventions are virtually always 0x00 = success;
+     * anything else means this specific set failed and the attribute
+     * store was NOT updated, which a poller like our own gateway would
+     * see as "never changes" -- exactly the Board Temp symptom. */
+    int set_status = (int)ezb_zcl_set_attr_value(ep, cluster_id, EZB_ZCL_CLUSTER_SERVER,
                             attr_id, EZB_ZCL_STD_MANUF_CODE, value_p, false);
     esp_zigbee_lock_release();
+    if (set_status != 0) {
+        ESP_LOGW(TAG, "[EP%d] set_attr_value FAILED: cluster=0x%04x attr=0x%04x status=0x%02x",
+                 ep, cluster_id, attr_id, set_status);
+    }
 
     ezb_zcl_report_attr_cmd_t report_cmd = {
         .cmd_ctrl = {
@@ -118,11 +129,11 @@ static void meter_update_channel(uint8_t ep, energy_accum_t *acc,
     meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
                      EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID, &p_raw);
 
-    /* --- apparent power (always derived: S = V × I) --- */
+    /* apparent_power (S = V × I) is kept as an internal value only -- it
+     * feeds the Power Factor fallback formula below and the debug log,
+     * but is no longer exposed as its own ZCL attribute: it's derived,
+     * not something the BL0939 measures directly. */
     float apparent_power = voltage * current;
-    uint16_t s_raw = (uint16_t)lroundf(apparent_power * METER_POWER_DIVISOR);
-    meter_push_attr(ep, EZB_ZCL_CLUSTER_ID_ELECTRICAL_MEASUREMENT,
-                     EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID, &s_raw);
 
     /* --- power factor: hardware measurement preferred over derived.
      * BL0939 A_CORNER/B_CORNER give the real phase angle between V and I
@@ -317,7 +328,6 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_RMS_VOLTAGE_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_RMS_CURRENT_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_ACTIVE_POWER_ID, &zero_s16);
-    ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_APPARENT_POWER_ID, &zero_u16);
     ezb_zcl_electrical_measurement_cluster_desc_add_attr(elec_desc, EZB_ZCL_ATTR_ELECTRICAL_MEASUREMENT_POWER_FACTOR_ID, &zero_s8);
 
     uint16_t v_mul = 1, v_div = METER_VOLTAGE_DIVISOR;
@@ -357,10 +367,32 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
      * BL0939 on-chip die temperature from TPS1 register (bytes 28-29 of
      * the 35-byte packet). Same sensor on both channels; both endpoints
      * carry it so each is self-contained. MeasuredValue init = 0x8000
-     * (ZCL "not available") until first real reading arrives. */
-    ezb_zcl_temperature_measurement_cluster_server_config_t temp_cfg = {0};
+     * (ZCL "not available") until first real reading arrives.
+     *
+     * FIX ATTEMPT #2: the previous {0} blank-init was the actual gap, not
+     * a duplicate-attribute conflict (that theory is now falsified -- the
+     * device log showed identical status=0x01 failures with or without
+     * the extra add_attr() call). Compare against the Metering cluster's
+     * config just below this function, which uses NAMED designated
+     * initializers (.current_summation_delivered, .status,
+     * .unit_of_measure) for its own mandatory attributes -- and Metering's
+     * CurrentSummationDelivered demonstrably DOES update correctly via
+     * this same push mechanism. Temperature's config never got the same
+     * treatment; {0} is a blank placeholder, not a verified value. Trying
+     * the equivalent named field here, following the exact same naming
+     * convention (ZCL "MeasuredValue" -> snake_case) as the three other
+     * confirmed field names in this file. If this field name is wrong,
+     * the compiler error will name the real one -- same resolution path
+     * that already fixed the Electrical Measurement cluster naming
+     * earlier in this project. */
+    ezb_zcl_temperature_measurement_cluster_server_config_t temp_cfg = {
+        .measured_value = (int16_t)0x8000, /* ZCL "not available" sentinel */
+    };
     ezb_zcl_cluster_desc_t temp_desc =
         ezb_zcl_temperature_measurement_create_cluster_desc(&temp_cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    /* Do NOT also add_attr() MeasuredValue here -- it's the cluster's
+     * mandatory attribute, already created above from temp_cfg. */
 
     /* Add min/max as optional attributes — the config struct only holds the
      * mandatory MeasuredValue; min/max are added separately. */
