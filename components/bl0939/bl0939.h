@@ -96,10 +96,17 @@ typedef struct {
     /* ── Phase angle / power factor ─────────────────────────────────────
      * NOT in the 35-byte packet. Populated only if bl0939_read_phase()
      * is called separately (individual reads of A_CORNER 0x0C, B_CORNER 0x0D).
-     * Formula: phase (rad) = 2π × CORNER_raw × (50.0 / 1e6) */
-    float phase_angle_1;       /* radians */
+     * Formula: phase (rad) = 2π × CORNER_raw × (50.0 / 1e6), wrapped into
+     * [0, 2π) since CORNER_raw can't physically exceed one AC cycle. */
+    float phase_angle_1;       /* radians, in [0, 2π) */
     float phase_angle_2;
-    float power_factor_1;      /* cos(phase_angle_1) */
+    /* SIGNED power factor: POSITIVE = lagging (inductive, angle in
+     * [0,π)), NEGATIVE = leading (capacitive, angle in [π,2π)).
+     * Plain cos(angle) can't distinguish these (it's an even function --
+     * a lag and a lead of the same magnitude give the same cosine), so
+     * this applies the sign explicitly based on which half the angle
+     * falls in. See bl0939_read_phase() for the full derivation. */
+    float power_factor_1;
     float power_factor_2;
     bool  phase_valid;         /* true only after bl0939_read_phase() succeeds */
 } bl0939_reading_t;

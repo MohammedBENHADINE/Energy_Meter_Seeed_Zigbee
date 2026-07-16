@@ -211,13 +211,40 @@ esp_err_t bl0939_read_phase(bl0939_reading_t *reading)
     uint16_t ca = (uint16_t)(a_corner & 0xFFFF);
     uint16_t cb = (uint16_t)(b_corner & 0xFFFF);
 
-    /* Phase angle formula (datasheet 2.9):
-     * phase (rad) = 2π × CORNER × (fc / f0)
-     * fc = 50 Hz (AC line), f0 = 1 MHz (sampling) */
+    /* Phase angle formula, straight from the datasheet (section 2.9):
+     *   phase (rad) = 2π × CORNER × (fc / f0)
+     * fc = 50Hz (AC line), f0 = 1MHz (sampling). Applied directly to the
+     * raw register value -- the datasheet does not document any modulo
+     * or range-restriction step here, so this driver doesn't invent one. */
     reading->phase_angle_1 = 2.0f * 3.14159265f * (float)ca * (50.0f / 1000000.0f);
     reading->phase_angle_2 = 2.0f * 3.14159265f * (float)cb * (50.0f / 1000000.0f);
-    reading->power_factor_1 = cosf(reading->phase_angle_1);
-    reading->power_factor_2 = cosf(reading->phase_angle_2);
+
+    /* Signed power factor -- convention: POSITIVE = lagging (inductive,
+     * angle in [0°,180°)), NEGATIVE = leading (capacitive, angle in
+     * [180°,360°)). This IS grounded in the datasheet: section 1.7.1's
+     * performance table separately characterizes "Phase lead" (labelled
+     * capacitive) vs "Phase lag" (labelled inductive) as distinct
+     * conditions the chip is sensitive to -- confirming the angle is
+     * meant to carry that distinction.
+     *
+     * Plain cosf(angle) -- what this used to be -- is an even function:
+     * cos(58.63°) == cos(301.37°) == cos(-58.63°). A 58.63° lag and a
+     * 58.63° lead produce the exact same value, so the old code could
+     * never represent a leading (capacitive) power factor at all, even
+     * when the load genuinely was capacitive.
+     *
+     * pf = angle<=180° ? +cos(angle) : -cos(angle) separates the two
+     * cases. Note this DOES have a jump right at exactly 180° -- that's
+     * not a bug to smooth over, it's the genuine physical boundary
+     * between "mostly lagging, mostly reactive" and "mostly leading,
+     * mostly reactive" (the same way longitude wraps at ±180°); a load
+     * sitting exactly there is degenerate (~0 real power) regardless. */
+    reading->power_factor_1 = (reading->phase_angle_1 <= 3.14159265f)
+                                   ?  cosf(reading->phase_angle_1)
+                                   : -cosf(reading->phase_angle_1);
+    reading->power_factor_2 = (reading->phase_angle_2 <= 3.14159265f)
+                                   ?  cosf(reading->phase_angle_2)
+                                   : -cosf(reading->phase_angle_2);
     reading->phase_valid = true;
 
     return ESP_OK;

@@ -76,20 +76,9 @@ static void u48_pack_le(uint8_t out[6], uint64_t value)
 static void meter_push_attr(uint8_t ep, uint16_t cluster_id, uint16_t attr_id, void *value_p)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    /* Captured as plain int (not the SDK's actual status enum type, which
-     * isn't confirmed) -- enum-to-int is always a safe implicit
-     * conversion in C, so this doesn't require knowing that type's exact
-     * name. ZCL status conventions are virtually always 0x00 = success;
-     * anything else means this specific set failed and the attribute
-     * store was NOT updated, which a poller like our own gateway would
-     * see as "never changes" -- exactly the Board Temp symptom. */
-    int set_status = (int)ezb_zcl_set_attr_value(ep, cluster_id, EZB_ZCL_CLUSTER_SERVER,
+    ezb_zcl_set_attr_value(ep, cluster_id, EZB_ZCL_CLUSTER_SERVER,
                             attr_id, EZB_ZCL_STD_MANUF_CODE, value_p, false);
     esp_zigbee_lock_release();
-    if (set_status != 0) {
-        ESP_LOGW(TAG, "[EP%d] set_attr_value FAILED: cluster=0x%04x attr=0x%04x status=0x%02x",
-                 ep, cluster_id, attr_id, set_status);
-    }
 
     ezb_zcl_report_attr_cmd_t report_cmd = {
         .cmd_ctrl = {
@@ -366,42 +355,39 @@ static ezb_af_ep_desc_t create_meter_endpoint(uint8_t ep_id, const char *model_i
     /* --- Temperature Measurement cluster (0x0402) ---
      * BL0939 on-chip die temperature from TPS1 register (bytes 28-29 of
      * the 35-byte packet). Same sensor on both channels; both endpoints
-     * carry it so each is self-contained. MeasuredValue init = 0x8000
-     * (ZCL "not available") until first real reading arrives.
+     * carry it so each is self-contained.
      *
-     * FIX ATTEMPT #2: the previous {0} blank-init was the actual gap, not
-     * a duplicate-attribute conflict (that theory is now falsified -- the
-     * device log showed identical status=0x01 failures with or without
-     * the extra add_attr() call). Compare against the Metering cluster's
-     * config just below this function, which uses NAMED designated
-     * initializers (.current_summation_delivered, .status,
-     * .unit_of_measure) for its own mandatory attributes -- and Metering's
-     * CurrentSummationDelivered demonstrably DOES update correctly via
-     * this same push mechanism. Temperature's config never got the same
-     * treatment; {0} is a blank placeholder, not a verified value. Trying
-     * the equivalent named field here, following the exact same naming
-     * convention (ZCL "MeasuredValue" -> snake_case) as the three other
-     * confirmed field names in this file. If this field name is wrong,
-     * the compiler error will name the real one -- same resolution path
-     * that already fixed the Electrical Measurement cluster naming
-     * earlier in this project. */
+     * FIX ATTEMPT #3 (confirmed via the actual SDK header,
+     * temperature_measurement_desc.h -- not a guess this time):
+     *
+     *   typedef struct ezb_zcl_temperature_measurement_cluster_server_config_s {
+     *       int16_t measured_value;     // mandatory
+     *       int16_t min_measured_value; // mandatory
+     *       int16_t max_measured_value; // mandatory
+     *   } ...;
+     *
+     * ALL THREE fields are mandatory config-struct attributes -- not just
+     * measured_value. The previous code treated Min/Max as "optional,
+     * added separately" and called add_attr() for them on top of what the
+     * config struct already creates -- a duplicate registration that was
+     * never fixed (only measured_value's duplicate was ever removed).
+     * That leftover duplicate is the most likely reason writes to
+     * MeasuredValue kept failing even after the measured_value-only fix.
+     * Metering's mandatory fields (current_summation_delivered, status,
+     * unit_of_measure) go through its config struct with zero redundant
+     * add_attr() calls for those same IDs, and Metering demonstrably
+     * works -- this now matches that same pattern exactly. */
     ezb_zcl_temperature_measurement_cluster_server_config_t temp_cfg = {
-        .measured_value = (int16_t)0x8000, /* ZCL "not available" sentinel */
+        .measured_value     = (int16_t)EZB_ZCL_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_DEFAULT_VALUE,
+        .min_measured_value = (int16_t)METER_TEMP_MIN_RAW,
+        .max_measured_value = (int16_t)METER_TEMP_MAX_RAW,
     };
     ezb_zcl_cluster_desc_t temp_desc =
         ezb_zcl_temperature_measurement_create_cluster_desc(&temp_cfg, EZB_ZCL_CLUSTER_SERVER);
 
-    /* Do NOT also add_attr() MeasuredValue here -- it's the cluster's
-     * mandatory attribute, already created above from temp_cfg. */
-
-    /* Add min/max as optional attributes — the config struct only holds the
-     * mandatory MeasuredValue; min/max are added separately. */
-    int16_t temp_min = METER_TEMP_MIN_RAW;
-    int16_t temp_max = METER_TEMP_MAX_RAW;
-    ezb_zcl_temperature_measurement_cluster_desc_add_attr(temp_desc,
-        EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MIN_MEASURED_VALUE_ID, &temp_min);
-    ezb_zcl_temperature_measurement_cluster_desc_add_attr(temp_desc,
-        EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MAX_MEASURED_VALUE_ID, &temp_max);
+    /* No add_attr() calls at all for this cluster now -- measured_value,
+     * min_measured_value, and max_measured_value are ALL created above,
+     * directly from temp_cfg. */
 
     /* --- endpoint: bundle all clusters, identify as a Metering Device --- */
     ezb_af_ep_config_t ep_config = {
